@@ -67,7 +67,7 @@ else while using this, or the two will fight over the connection.
 
 In the bar:
 
-- **Left click** the gear → status card.
+- **Left click** the bike → status card.
 - **Right click** → start/stop the bridge.
 - **Middle click** → restart it.
 

@@ -202,7 +202,7 @@ BarWidget {
     id: button
     anchors.fill: parent
     bar: root.bar
-    text: "󰒓"
+    text: "󰂣"
     dimmed: !root.connected
     tooltipText: root.tooltipText
     onPressed: function(mouseButton) {
@@ -239,7 +239,7 @@ BarWidget {
 
           Text {
             anchors.centerIn: parent
-            text: "󰒓"
+            text: "󰂣"
             color: root.connected ? root.urgent : root.foreground
             font.family: root.fontFamily
             font.pixelSize: Style.font.displayLarge
