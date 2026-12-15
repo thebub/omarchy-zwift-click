@@ -55,8 +55,8 @@ Then pair the Click once (skip if BlueZ already knows it):
 bluetoothctl
 > scan on
 # press a button on the Click so it advertises
-> pair CB:88:1F:C0:6C:A8
-> trust CB:88:1F:C0:6C:A8
+> pair XX:XX:XX:XX:XX:XX
+> trust XX:XX:XX:XX:XX:XX
 > scan off
 ```
 
