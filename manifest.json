@@ -1,0 +1,22 @@
+{
+  "schemaVersion": 1,
+  "id": "io.github.thebub.zwift-click",
+  "name": "Zwift Click",
+  "version": "1.0.0",
+  "author": "thebub",
+  "license": "MIT",
+  "description": "Zwift Click shifter bridge for Pedal Mania: connection status, start/stop and shifting options in the bar.",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "Zwift Click",
+    "description": "Zwift Click shifter bridge status and controls for Pedal Mania virtual gears.",
+    "category": "System",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}

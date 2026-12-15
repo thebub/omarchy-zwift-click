@@ -1,0 +1,539 @@
+#!/usr/bin/env -S uv run --quiet --script
+# /// script
+# requires-python = ">=3.10"
+# dependencies = ["bleak>=0.22,<1", "evdev>=1.7"]
+# ///
+"""zwift-click-bridge — Zwift Click (v1) buttons -> keyboard keys.
+
+The Zwift Click speaks Zwift's own BLE protocol (not HID), so a game never
+sees it as a keyboard. This daemon connects to one or both Click units,
+performs the "RideOn" handshake, decodes the button frames and injects the
+arrow keys that Pedal Mania uses for virtual gears.
+
+Defaults, matching a bike's shifters:
+  "+" button  ->  Up    (Pedal Mania: a harder gear)
+  "-" button  ->  Down  (Pedal Mania: an easier gear)
+
+Keys are only injected while the Pedal Mania window is focused, so the
+daemon can stay running without typing arrows into other apps.
+
+Settings can also live in ~/.config/zwift-click-bridge/config.json:
+  {"swap": false, "any_window": false}
+(command-line flags override the file).
+
+The daemon writes its live state to
+~/.local/state/zwift-click-bridge/status.json for the bar widget and
+zwift-click-bridge-ctl.
+
+Usage:
+  zwift-click-bridge            # ride
+  zwift-click-bridge --test     # print presses, send no keys
+  zwift-click-bridge --swap     # flip up/down
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import logging
+import os
+import pathlib
+import subprocess
+import time
+
+from bleak import BleakClient, BleakScanner
+from bleak.backends.device import BLEDevice
+
+MFR_ZWIFT = 0x094A          # Zwift, Inc
+SIDE_CLICK_V1 = 0x09        # "BC1", the Zwift Click v1
+
+SVC_RIDE = "0000fc82-0000-1000-8000-00805f9b34fb"      # newer firmware
+SVC_CUSTOM = "00000001-19ca-4651-86e5-fa29dcdd09d1"    # older firmware
+CH_ASYNC = "00000002-19ca-4651-86e5-fa29dcdd09d1"      # notify: button frames
+CH_SYNC_RX = "00000003-19ca-4651-86e5-fa29dcdd09d1"    # write: commands
+CH_SYNC_TX = "00000004-19ca-4651-86e5-fa29dcdd09d1"    # indicate: replies
+
+RIDE_ON = b"RideOn"
+OP_BUTTONS = 0x37           # ClickKeyPadStatus, fields 1=plus 2=minus, 0=pressed
+OP_EMPTY = 0x15
+OP_BATTERY = 0x19
+OP_GOODBYE = 0xFE
+
+GAME_CLASSES = ("pedal mania", "pedalmania")
+
+log = logging.getLogger("zwift-click")
+
+
+def state_path() -> pathlib.Path:
+    base = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
+    return pathlib.Path(base) / "zwift-click-bridge" / "status.json"
+
+
+def config_path() -> pathlib.Path:
+    base = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+    return pathlib.Path(base) / "zwift-click-bridge" / "config.json"
+
+
+def load_config() -> dict:
+    try:
+        with open(config_path(), encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except FileNotFoundError:
+        return {}
+    except Exception as exc:  # noqa: BLE001
+        log.warning("ignoring unreadable config %s: %r", config_path(), exc)
+        return {}
+
+
+def _unpack(value):
+    """Unwrap D-Bus variants (possibly nested)."""
+    while hasattr(value, "value") and not isinstance(value, (bytes, bytearray, str, dict, list)):
+        value = value.value
+    return value
+
+
+async def known_bluez_clicks() -> list[tuple[BLEDevice, bool]]:
+    """Zwift Click v1 units BlueZ already knows, with D-Bus path and state.
+
+    A paired unit that is asleep advertises nothing, so the scanner alone can
+    never see it. BlueZ remembers it (and may already hold a connection).
+    """
+    try:
+        from dbus_fast import BusType
+        from dbus_fast.aio import MessageBus
+
+        bus = await MessageBus(bus_type=BusType.SYSTEM).connect()
+        try:
+            intro = await bus.introspect("org.bluez", "/")
+            obj = bus.get_proxy_object("org.bluez", "/", intro)
+            mgr = obj.get_interface("org.freedesktop.DBus.ObjectManager")
+            objects = await mgr.call_get_managed_objects()
+        finally:
+            bus.disconnect()
+    except Exception as exc:  # noqa: BLE001
+        log.debug("BlueZ object query failed: %r", exc)
+        return []
+
+    found = []
+    for path, interfaces in objects.items():
+        dev = interfaces.get("org.bluez.Device1")
+        if not dev or not isinstance(path, str) or "/dev_" not in path:
+            continue
+        name = _unpack(dev.get("Name", dev.get("Alias", "")))
+        address = _unpack(dev.get("Address", ""))
+        if "zwift click" not in str(name).lower():
+            continue
+        mfr = _unpack(dev.get("ManufacturerData")) or {}
+        if isinstance(mfr, dict):
+            raw = _unpack(mfr.get(MFR_ZWIFT))
+            if isinstance(raw, (bytes, bytearray)) and len(raw) > 0:
+                side = raw[0]
+                if side != SIDE_CLICK_V1:
+                    log.info(
+                        "%s looks like a newer Zwift controller (manufacturer side 0x%02x);"
+                        " this bridge only speaks the Click v1 protocol",
+                        name, side,
+                    )
+                    continue
+        props = {k: _unpack(v) for k, v in dev.items()}
+        ble_device = BLEDevice(
+            address, str(name), details={"path": path, "props": props}, rssi=-127,
+        )
+        found.append((ble_device, bool(_unpack(dev.get("Connected", False)))))
+    return found
+
+
+def bluez_connected(address: str) -> bool:
+    """Whether BlueZ itself holds a connection to the unit right now."""
+    try:
+        out = subprocess.run(
+            ["bluetoothctl", "info", address], capture_output=True, text=True, timeout=3,
+        ).stdout
+    except Exception:  # noqa: BLE001
+        return False
+    for line in out.splitlines():
+        s = line.strip()
+        if s.startswith("Connected:"):
+            return s.endswith("yes")
+    return False
+
+
+def pb_fields(data: bytes) -> dict[int, list[int | bytes]]:
+    """Minimal protobuf reader: field number -> values."""
+    out: dict[int, list[int | bytes]] = {}
+    i, n = 0, len(data)
+    while i < n:
+        shift = value = 0
+        while True:
+            if i >= n:
+                raise ValueError("truncated varint")
+            b = data[i]
+            i += 1
+            value |= (b & 0x7F) << shift
+            if not b & 0x80:
+                break
+            shift += 7
+        field, wire = value >> 3, value & 7
+        if wire == 0:
+            v = shift = 0
+            while True:
+                if i >= n:
+                    raise ValueError("truncated varint")
+                b = data[i]
+                i += 1
+                v |= (b & 0x7F) << shift
+                if not b & 0x80:
+                    break
+                shift += 7
+            out.setdefault(field, []).append(v)
+        elif wire == 2:
+            ln = 0
+            shift = 0
+            while True:
+                b = data[i]
+                i += 1
+                ln |= (b & 0x7F) << shift
+                if not b & 0x80:
+                    break
+                shift += 7
+            out.setdefault(field, []).append(data[i:i + ln])
+            i += ln
+        elif wire in (1, 5):
+            ln = 8 if wire == 1 else 4
+            out.setdefault(field, []).append(data[i:i + ln])
+            i += ln
+        else:
+            raise ValueError(f"wire type {wire}")
+    return out
+
+
+def hexs(b: bytes) -> str:
+    return b.hex(" ")
+
+
+class Keys:
+    """Arrow keys for Pedal Mania, sent through a virtual keyboard."""
+
+    def __init__(self, test: bool, any_window: bool):
+        self.test = test
+        self.any_window = any_window
+        self.ui = None
+        if not test:
+            from evdev import UInput, ecodes as e
+
+            self.e = e
+            self.ui = UInput(
+                {e.EV_KEY: [e.KEY_UP, e.KEY_DOWN]},
+                name="Zwift Click Bridge",
+                version=1,
+            )
+        log.info("keys: %s", "test mode, nothing is sent" if test else "uinput virtual keyboard")
+
+    def game_focused(self) -> bool:
+        if self.any_window:
+            return True
+        try:
+            raw = subprocess.run(
+                ["hyprctl", "-j", "activewindow"],
+                capture_output=True, text=True, timeout=0.5,
+            ).stdout
+            win = json.loads(raw) if raw.strip() else {}
+        except Exception:  # no hyprctl, no json: don't block the rider
+            return True
+        text = f"{win.get('class', '')} {win.get('initialClass', '')} {win.get('title', '')}".lower()
+        return any(g in text for g in GAME_CLASSES)
+
+    def tap(self, which: str) -> tuple[bool, str | None]:
+        """Send one key. Returns (sent, reason_if_skipped)."""
+        name = "up" if which == "up" else "down"
+        if self.test:
+            print(f"  -> {name.upper()}", flush=True)
+            return False, "test"
+        if not self.game_focused():
+            log.info("key %s skipped: Pedal Mania is not the focused window", name)
+            return False, "unfocused"
+        code = self.e.KEY_UP if which == "up" else self.e.KEY_DOWN
+        self.ui.write(self.e.EV_KEY, code, 1)
+        self.ui.syn()
+        time.sleep(0.012)
+        self.ui.write(self.e.EV_KEY, code, 0)
+        self.ui.syn()
+        log.info("key %s sent", name)
+        return True, None
+
+
+class Unit:
+    """One Zwift Click pod."""
+
+    def __init__(self, bridge: "Bridge", device: BLEDevice):
+        self.bridge = bridge
+        self.device = device
+        self.address = device.address
+        self.name = device.name or "Zwift Click"
+        self.plus = False
+        self.minus = False
+        self.connected = False
+        self.battery: int | None = None
+        self.wake = asyncio.Event()
+
+    @property
+    def tag(self) -> str:
+        return f"{self.name or 'Zwift Click'} [{self.address[-5:]}]"
+
+    def on_frame(self, data: bytes) -> None:
+        if data.startswith(RIDE_ON) or data[:2] in (b"\x01\x03", b"\x01\x04", b"\x02\x03"):
+            log.info("%s handshake reply: %s", self.tag, hexs(data))
+            return
+        op = data[0]
+        if op == OP_BUTTONS:
+            try:
+                fields = pb_fields(data[1:])
+            except ValueError as exc:
+                log.warning("%s bad button frame %s (%s)", self.tag, hexs(data), exc)
+                return
+            self.update(
+                plus=None if 1 not in fields else fields[1][0] == 0,
+                minus=None if 2 not in fields else fields[2][0] == 0,
+                raw=data,
+            )
+        elif op == OP_EMPTY:
+            return
+        elif op == OP_BATTERY:
+            log.debug("%s battery frame %s", self.tag, hexs(data))
+            if len(data) >= 3 and 0 <= data[2] <= 100 and data[2] != self.battery:
+                self.battery = data[2]
+                self.bridge.write_status()
+        elif op == OP_GOODBYE:
+            log.info("%s said goodbye (going to sleep)", self.tag)
+        else:
+            log.debug("%s op=0x%02x %s", self.tag, op, hexs(data))
+
+    def update(self, plus: bool | None, minus: bool | None, raw: bytes) -> None:
+        log.debug("%s frame %s (plus=%s minus=%s)", self.tag, hexs(raw), plus, minus)
+        if plus is not None and plus != self.plus:
+            self.plus = plus
+            if plus:
+                log.info("%s + pressed", self.tag)
+                self.bridge.press(self, "plus")
+        if minus is not None and minus != self.minus:
+            self.minus = minus
+            if minus:
+                log.info("%s - pressed", self.tag)
+                self.bridge.press(self, "minus")
+
+
+class Bridge:
+    def __init__(self, opts: argparse.Namespace):
+        self.opts = opts
+        self.keys = Keys(test=opts.test, any_window=opts.any_window)
+        self.units: dict[str, Unit] = {}
+        self.seen: dict[str, float] = {}
+        self.started = time.time()
+        self.last_press: dict | None = None
+
+    def press(self, unit: Unit, button: str) -> None:
+        up = button == "plus"
+        if self.opts.swap:
+            up = not up
+        key = "up" if up else "down"
+        sent, reason = self.keys.tap(key)
+        self.last_press = {
+            "time": time.time(),
+            "unit": unit.tag,
+            "button": button,
+            "key": key,
+            "sent": sent,
+            "reason": reason,
+        }
+        self.write_status()
+
+    def write_status(self) -> None:
+        """Write the live state for the widget / ctl; failures never hurt the ride."""
+        try:
+            any_connected = any(u.connected for u in self.units.values())
+            snapshot = {
+                "pid": os.getpid(),
+                "state": "connected" if any_connected else "waiting",
+                "started": self.started,
+                "updated": time.time(),
+                "units": [
+                    {
+                        "address": u.address,
+                        "name": u.name,
+                        "connected": u.connected,
+                        "battery": u.battery,
+                    }
+                    for u in self.units.values()
+                ],
+                "last_press": self.last_press,
+                "swap": bool(self.opts.swap),
+                "any_window": bool(self.opts.any_window),
+                "test": bool(self.opts.test),
+            }
+            path = state_path()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(snapshot, indent=2), encoding="utf-8")
+            os.replace(tmp, path)
+        except Exception as exc:  # noqa: BLE001
+            log.debug("status write failed: %r", exc)
+
+    # -- scanning ---------------------------------------------------------
+    @staticmethod
+    def is_click(device, adv) -> bool:
+        mfr = adv.manufacturer_data.get(MFR_ZWIFT)
+        if mfr is not None:
+            return bool(mfr) and mfr[0] == SIDE_CLICK_V1
+        name = (adv.local_name or device.name or "").lower()
+        return "zwift click" in name
+
+    def on_detect(self, device, adv) -> None:
+        if not self.is_click(device, adv):
+            return
+        side = adv.manufacturer_data.get(MFR_ZWIFT, b"?")[0]
+        addr = device.address
+        self.seen[addr] = time.monotonic()
+        unit = self.units.get(addr)
+        if unit is None:
+            unit = Unit(self, device)
+            self.units[addr] = unit
+            log.info("found %s (manufacturer side 0x%02x)", unit.tag, side)
+            asyncio.get_running_loop().create_task(self.run_unit(unit))
+        else:
+            unit.device = device
+        unit.wake.set()
+
+    # -- one unit, forever ------------------------------------------------
+    async def run_unit(self, unit: Unit) -> None:
+        backoff = 2.0
+        while True:
+            # A sleeping Click only advertises after a button press. One that
+            # BlueZ already holds (paired & connected elsewhere) needs no advert.
+            fresh_advert = time.monotonic() - self.seen.get(unit.address, 0) < 5
+            if not fresh_advert and not bluez_connected(unit.address):
+                unit.wake.clear()
+                try:
+                    await asyncio.wait_for(unit.wake.wait(), 1.0)
+                except asyncio.TimeoutError:
+                    pass
+                continue
+            unit.wake.clear()
+            try:
+                await self.session(unit)
+                backoff = 2.0
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - keep riding
+                log.warning("%s session error: %r", unit.tag, exc)
+                await asyncio.sleep(backoff := min(backoff * 2, 15))
+            else:
+                await asyncio.sleep(1.0)
+
+    async def session(self, unit: Unit) -> None:
+        log.info("%s connecting", unit.tag)
+        disconnected = asyncio.Event()
+        # Pass the BLEDevice so bleak uses BlueZ's known object path instead of
+        # running its own discovery (which fails while asleep or already connected).
+        client = BleakClient(
+            unit.device,
+            disconnected_callback=lambda _c: disconnected.set(),
+            timeout=20,
+        )
+        await client.connect()
+        try:
+            log.info("%s connected", unit.tag)
+            chars: dict[str, object] = {}
+            services = []
+            for svc in client.services:
+                services.append(svc.uuid.lower())
+                for ch in svc.characteristics:
+                    chars[ch.uuid.lower()] = ch
+            log.debug("%s services: %s", unit.tag, services)
+            if CH_ASYNC not in chars or CH_SYNC_RX not in chars:
+                raise RuntimeError(f"Zwift service not found (services: {services})")
+
+            await client.start_notify(chars[CH_ASYNC], lambda _c, d: unit.on_frame(bytes(d)))
+            if CH_SYNC_TX in chars:
+                try:
+                    await client.start_notify(chars[CH_SYNC_TX], lambda _c, d: unit.on_frame(bytes(d)))
+                except Exception as exc:  # indications may not be offered
+                    log.debug("%s no sync-tx notifications: %r", unit.tag, exc)
+
+            await client.write_gatt_char(chars[CH_SYNC_RX], RIDE_ON, response=False)
+            log.info("%s sent RideOn handshake", unit.tag)
+            unit.plus = unit.minus = False
+            unit.connected = True
+            self.write_status()
+
+            while not disconnected.is_set():
+                await asyncio.sleep(0.5)
+        finally:
+            unit.connected = False
+            try:
+                await client.disconnect()
+            except Exception:  # noqa: BLE001
+                pass
+            log.info("%s disconnected", unit.tag)
+            self.write_status()
+
+
+async def main(opts: argparse.Namespace) -> None:
+    bridge = Bridge(opts)
+    bridge.write_status()
+    for ble_device, connected in await known_bluez_clicks():
+        if ble_device.address in bridge.units:
+            continue
+        unit = Unit(bridge, ble_device)
+        bridge.units[unit.address] = unit
+        log.info("known %s%s", unit.tag, " (connected)" if connected else " (sleeping)")
+        asyncio.get_running_loop().create_task(bridge.run_unit(unit))
+    scanner = BleakScanner(detection_callback=bridge.on_detect)
+    await scanner.start()
+    log.info("scanning for Zwift Click units; press a button to wake a sleeping one")
+    try:
+        while True:
+            await asyncio.sleep(3600)
+    finally:
+        await scanner.stop()
+
+
+def parse_args() -> argparse.Namespace:
+    p = argparse.ArgumentParser(
+        description="Zwift Click (v1) buttons to keys for Pedal Mania's virtual gears",
+    )
+    p.add_argument("--test", action="store_true", help="print presses, send no keys")
+    p.add_argument(
+        "--swap", action="store_true", default=None,
+        help="'+' = easier gear, '-' = harder (overrides config file)",
+    )
+    p.add_argument(
+        "--any-window", action="store_true", default=None,
+        help="send the keys whatever window is focused (overrides config file)",
+    )
+    p.add_argument("-v", "--verbose", action="store_true", help="log raw frames")
+    return p.parse_args()
+
+
+if __name__ == "__main__":
+    opts = parse_args()
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(message)s",
+        datefmt="%H:%M:%S",
+    )
+    if opts.verbose:
+        log.setLevel(logging.DEBUG)
+    else:
+        logging.getLogger("bleak").setLevel(logging.WARNING)
+        logging.getLogger("dbus_fast").setLevel(logging.WARNING)
+    cfg = load_config()
+    if opts.swap is None:
+        opts.swap = bool(cfg.get("swap", False))
+    if opts.any_window is None:
+        opts.any_window = bool(cfg.get("any_window", False))
+    try:
+        asyncio.run(main(opts))
+    except KeyboardInterrupt:
+        pass

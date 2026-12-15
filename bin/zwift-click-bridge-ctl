@@ -1,0 +1,222 @@
+#!/usr/bin/env python3
+"""zwift-click-bridge-ctl — control and inspect the Zwift Click bridge service.
+
+Commands:
+  status [--json]          show service and connection state
+  start | stop | restart | toggle
+  enable | disable         start at login, or stop doing so
+  set swap on|off          swap which Click button shifts up
+  set any-window on|off    send keys whatever window is focused
+  last                     print the last button press
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import pathlib
+import subprocess
+import sys
+
+UNIT = "zwift-click-bridge.service"
+
+
+def run(args: list[str]) -> subprocess.CompletedProcess:
+    return subprocess.run(args, capture_output=True, text=True, timeout=10)
+
+
+def systemctl(*args: str) -> subprocess.CompletedProcess:
+    return run(["systemctl", "--user", *args])
+
+
+def config_path() -> pathlib.Path:
+    base = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+    return pathlib.Path(base) / "zwift-click-bridge" / "config.json"
+
+
+def status_path() -> pathlib.Path:
+    base = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
+    return pathlib.Path(base) / "zwift-click-bridge" / "status.json"
+
+
+def read_json(path: pathlib.Path, fallback):
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return fallback
+
+
+def write_json(path: pathlib.Path, data) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def load_config() -> dict:
+    cfg = read_json(config_path(), {})
+    if not isinstance(cfg, dict):
+        cfg = {}
+    return {
+        "swap": bool(cfg.get("swap", False)),
+        "any_window": bool(cfg.get("any_window", False)),
+    }
+
+
+def save_config(cfg: dict) -> None:
+    write_json(config_path(), {"swap": bool(cfg["swap"]), "any_window": bool(cfg["any_window"])})
+
+
+def unit_state() -> tuple[str, str]:
+    p = systemctl("show", UNIT, "-p", "ActiveState", "-p", "UnitFileState")
+    kv = {}
+    for line in p.stdout.splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            kv[k.strip()] = v.strip()
+    return kv.get("ActiveState", "unknown"), kv.get("UnitFileState", "unknown")
+
+
+def get_status() -> dict:
+    active_state, file_state = unit_state()
+    cfg = load_config()
+    daemon = read_json(status_path(), None)
+    active = active_state == "active"
+    state = "stopped"
+    units = []
+    last_press = None
+    if active and isinstance(daemon, dict):
+        state = str(daemon.get("state", "waiting"))
+        raw_units = daemon.get("units")
+        if isinstance(raw_units, list):
+            for u in raw_units:
+                if isinstance(u, dict):
+                    units.append({
+                        "address": str(u.get("address", "")),
+                        "name": str(u.get("name", "Zwift Click")),
+                        "connected": bool(u.get("connected", False)),
+                        "battery": u.get("battery") if isinstance(u.get("battery"), int) else None,
+                    })
+        lp = daemon.get("last_press")
+        if isinstance(lp, dict):
+            last_press = {
+                "time": float(lp.get("time", 0)),
+                "unit": str(lp.get("unit", "")),
+                "button": str(lp.get("button", "")),
+                "key": str(lp.get("key", "")),
+                "sent": bool(lp.get("sent", False)),
+                "reason": lp.get("reason"),
+            }
+    if active and state not in ("connected", "waiting"):
+        state = "waiting"
+    return {
+        "active": active,
+        "active_state": active_state,
+        "enabled": file_state == "enabled",
+        "unit_file_state": file_state,
+        "state": state,
+        "units": units,
+        "last_press": last_press,
+        "swap": cfg["swap"],
+        "any_window": cfg["any_window"],
+        "config_path": str(config_path()),
+    }
+
+
+def print_status(st: dict) -> None:
+    print(f"Service:  {'running' if st['active'] else st['active_state']} ({'enabled at login' if st['enabled'] else 'not enabled at login'})")
+    if not st["active"]:
+        print("Click:    stopped")
+    elif st["state"] == "connected":
+        for u in st["units"]:
+            if u["connected"]:
+                battery = f", battery {u['battery']}%" if u["battery"] is not None else ""
+                print(f"Click:    connected to {u['name']} [{u['address'][-5:]}]{battery}")
+    else:
+        print("Click:    waiting for a Click (press a button to wake it)")
+    print(f"Settings: swap={'on' if st['swap'] else 'off'}, any-window={'on' if st['any_window'] else 'off'}")
+    lp = st["last_press"]
+    if lp:
+        import time
+        when = time.strftime("%H:%M:%S", time.localtime(lp["time"]))
+        outcome = f"sent {lp['key']}" if lp["sent"] else f"skipped ({lp['reason']})"
+        print(f"Last:     {lp['button']} at {when}: {outcome}")
+    else:
+        print("Last:     no presses since the service started")
+
+
+def set_option(key: str, value: str) -> int:
+    if key not in ("swap", "any-window"):
+        print(f"unknown setting: {key}", file=sys.stderr)
+        return 2
+    if value.lower() in ("on", "true", "1", "yes"):
+        on = True
+    elif value.lower() in ("off", "false", "0", "no"):
+        on = False
+    else:
+        print("value must be on or off", file=sys.stderr)
+        return 2
+    cfg = load_config()
+    cfg["swap" if key == "swap" else "any_window"] = on
+    save_config(cfg)
+    active, _ = unit_state()
+    if active == "active":
+        p = systemctl("restart", UNIT)
+        if p.returncode != 0:
+            print(p.stderr.strip() or "restart failed", file=sys.stderr)
+            return 1
+    print(f"{key} {'on' if on else 'off'}")
+    return 0
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) < 2 or argv[1] in ("-h", "--help", "help"):
+        print(__doc__.strip())
+        return 0
+    cmd = argv[1]
+    if cmd == "status":
+        st = get_status()
+        if "--json" in argv[2:]:
+            print(json.dumps(st))
+        else:
+            print_status(st)
+        return 0
+    if cmd in ("start", "stop", "restart"):
+        p = systemctl(cmd, UNIT)
+        if p.returncode != 0:
+            print(p.stderr.strip() or f"{cmd} failed", file=sys.stderr)
+            return 1
+        return 0
+    if cmd == "toggle":
+        active, _ = unit_state()
+        return main([argv[0], "stop" if active == "active" else "start"])
+    if cmd == "enable":
+        p = systemctl("enable", "--now", UNIT)
+        if p.returncode != 0:
+            print(p.stderr.strip() or "enable failed", file=sys.stderr)
+            return 1
+        return 0
+    if cmd == "disable":
+        p = systemctl("disable", "--now", UNIT)
+        if p.returncode != 0:
+            print(p.stderr.strip() or "disable failed", file=sys.stderr)
+            return 1
+        return 0
+    if cmd == "set":
+        if len(argv) != 4:
+            print("usage: zwift-click-bridge-ctl set <swap|any-window> <on|off>", file=sys.stderr)
+            return 2
+        return set_option(argv[2], argv[3])
+    if cmd == "last":
+        lp = get_status().get("last_press")
+        if not lp:
+            print("no presses since the service started")
+        else:
+            print(json.dumps(lp))
+        return 0
+    print(f"unknown command: {cmd}", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

@@ -1,0 +1,16 @@
+[Unit]
+Description=Zwift Click shifter buttons to Pedal Mania gear keys
+Documentation=file://%h/.local/bin/zwift-click-bridge
+After=bluetooth.service
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/zwift-click-bridge
+# uv's wrapper exits 143 when stopped with SIGTERM; count that as a clean stop
+# so `systemctl --user stop` really stops it instead of triggering a restart.
+SuccessExitStatus=143 SIGTERM
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target
